@@ -8,23 +8,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define FEATURE_DIM 784
-#define ROWS 1000
-#define DEFAULT_BINS 255
+#define FEATURE_DIM 60
+#define ROWS 207
+#define DEFAULT_BINS 20
+#define DEFAULT_MAX_DEPTH 2
+#define HOLDOUT_LENGTH 15
 
-// Decision tree (constant piecewise, classification)
-//	-> tree building
-//		-> finding entropy
-//		-> partitioning
-// Gradient boosting trees
-
-// X -> n * m
-// y -> n * 1
 typedef struct {
   uint32_t rows, cols;
-  // Accessing -> (i, j) (row-major)
-  // (i) -> rows * i, (j) -> j
-  // (i, j) -> rows * i + j
   float *data;
 } Matrix;
 
@@ -38,6 +29,17 @@ void mat_set(Matrix *input, uint32_t row, uint32_t col, float val) {
   assert(row >= 0 && row < input->rows);
   assert(col >= 0 && col < input->cols);
   input->data[row * input->cols + col] = val;
+}
+
+Matrix *mat_get_row_full(Matrix *input, uint32_t row) {
+  Matrix *row_mat = (Matrix *)malloc(sizeof(Matrix));
+  row_mat->cols = input->cols;
+  row_mat->rows = 1;
+  row_mat->data = malloc(sizeof(float) * row_mat->cols);
+  for (uint32_t col = 0; col < input->cols; col++) {
+    mat_set(row_mat, 0, col, mat_get(input, row, col));
+  }
+  return row_mat;
 }
 
 float *mat_get_col(Matrix *input, uint32_t col) {
@@ -57,18 +59,17 @@ typedef struct {
 
 Matrix *mat_hstack(Matrix *base, Matrix *ext) {
   assert(base->rows == ext->rows);
-  // TODO: helper for matrix creation
+  // Helper for matrix creation
   Matrix *stacked_mat = (Matrix *)malloc(sizeof(Matrix));
   stacked_mat->cols = base->cols + ext->cols;
   stacked_mat->rows = base->rows;
   stacked_mat->data =
       malloc(sizeof(float) * stacked_mat->cols * stacked_mat->rows);
 
-  // By memcpy?
   for (uint32_t row = 0; row < stacked_mat->rows; row++)
     for (uint32_t col = 0; col < stacked_mat->cols; col++) {
-      float val = row < base->rows ? mat_get(base, row, col)
-                                   : mat_get(ext, row, col % base->cols);
+      float val = col < base->cols ? mat_get(base, row, col)
+                                   : mat_get(ext, row, col - base->cols);
       mat_set(stacked_mat, row, col, val);
     }
 
@@ -106,13 +107,8 @@ MatrixTuple mat_hsplit(Matrix *input, uint32_t split_idx) {
 
 typedef enum { SELECT_EQUAL, SELECT_GT, SELECT_LTE } Select_Type;
 
-// TODO: indices for labels?
 typedef struct {
-  // Might be unnecessary
-  // bool *feature_set;
-  // Index of the filter column
   uint32_t filter_col;
-  // Numerical features only
   float threshold;
   Select_Type type;
 } Select_Args;
@@ -168,70 +164,75 @@ Matrix *mat_subselect(Matrix *input, Select_Args args) {
   return sub_mat;
 }
 
-// Arg order, data types
-// Simplify the edge cases
-// Forward declare
-void bin_map(Matrix *bm, Matrix *input) {
+void bin_map_c(Matrix *bm, Matrix *input) {
   uint32_t bins = bm->rows;
-  assert(bins != 0);
+  assert(bins > 0 && input->rows >= bins && bm->cols == input->cols);
 
-  size_t row = 0;
-  size_t n_in = 0;
-  float ratio = (float)input->rows / bins;
-  double *sum_w = malloc(sizeof(double) * input->cols);
-  for (; row < input->rows; row++) {
-    for (size_t col = 0; col < input->cols; col++) {
-      size_t nth_bin = (size_t)(row / ratio);
-      if (nth_bin % bins == 0 && nth_bin != 0 && row != 0) {
-        mat_set(bm, (uint32_t)(row / ratio - 1), col, sum_w[col] / ratio);
-        sum_w[col] = 0;
-        n_in = 0;
+  for (uint32_t b = 0; b < bins; b++) {
+    uint32_t start = (uint32_t)b * input->rows / bins;
+    uint32_t end = (uint32_t)(b + 1) * input->rows / bins;
+    uint32_t n_in = end - start;
+
+    for (uint32_t col = 0; col < input->cols; col++) {
+      double sum = 0.0;
+      for (uint32_t row = start; row < end; row++) {
+        sum += mat_get(input, row, col);
       }
-      sum_w[col] += mat_get(input, row, col);
+      mat_set(bm, b, col, sum / (double)n_in);
     }
-    n_in++;
   }
+}
 
-  for (size_t col = 0; col < input->cols; col++) {
-    assert(n_in != 0);
-    mat_set(bm, (uint32_t)(row / ratio - 1), col, sum_w[col] / (double)n_in);
+void bin_map_d(Matrix *bm, Matrix *input) {
+  uint32_t bins = bm->rows;
+  assert(bins > 0 && input->rows >= bins && bm->cols == input->cols);
+
+  for (uint32_t b = 0; b < bins; b++) {
+    uint32_t start = (uint32_t)b * input->rows / bins;
+    uint32_t end = (uint32_t)(b + 1) * input->rows / bins;
+    uint32_t n_in = end - start;
+
+    for (uint32_t col = 0; col < input->cols; col++) {
+      uint32_t ones = 0;
+      for (uint32_t row = start; row < end; row++) {
+        ones += (mat_get(input, row, col) != 0.0f);
+      }
+      mat_set(bm, b, col, ones * 2 >= n_in ? 1.0f : 0.0f);
+    }
   }
-
-  free(sum_w);
 }
 
 typedef struct {
   bool is_leaf;
-  // Depending on if this is a leaf node,
-  // the value is either the splitting
-  // threshold or the constant prediction
+  // Threshold
   float value;
+  // Pred
+  float pred;
   uint32_t col;
 
   struct Node *left, *right;
 } Node;
 
-// See Algorithm 1: Histogram-based Algorithm
 typedef struct {
   uint32_t max_depth;
-
+  // Must be set!
+  // uint32_t features;
   Node *root;
 } Model;
 
 // Rename -> for binary classification
 // https://en.wikipedia.org/wiki/ID3_algorithm#Entropy
 // Entropy of the last col, the label -> assumes a subselection is made
+// _entropy for multiclass, generic?
 float entropy_calc_binary(Matrix *dataset) {
-  double entropy = 0.0;
-  uint32_t ones = 0;
-  uint32_t zeros = 0;
+  double entropy = 0.0f;
+  uint32_t ones = 0, zeros = 0;
 
   for (uint32_t row = 0; row < dataset->rows; row++) {
     // Allow for small floating point error
     if (fabsf(mat_get(dataset, row, dataset->cols - 1)) < 1e-12) {
       zeros++;
     } else {
-      // All other non-zero labels turn to binary one
       ones++;
     }
   }
@@ -250,7 +251,6 @@ float median(float *vals, uint32_t n) {
   return n % 2 == 0 ? (vals[n / 2 - 1] + vals[n / 2]) / 2.0 : vals[n / 2];
 }
 
-// NOTE: Requires a resplit and recalc median
 uint32_t max_information_gain_col(Matrix *dataset, bool *feature_set) {
   float *inf_gains = malloc(sizeof(float) * dataset->cols);
   float base_entropy = entropy_calc_binary(dataset);
@@ -276,88 +276,207 @@ uint32_t max_information_gain_col(Matrix *dataset, bool *feature_set) {
     }
   }
 
-  uint32_t max = inf_gains[0];
+  float max = inf_gains[0];
+  uint32_t max_idx = 0;
   for (uint32_t i = 1; i < dataset->cols; i++) {
     if (inf_gains[i] > max) {
       max = inf_gains[i];
+      max_idx = i;
     }
   }
 
-  return max;
+  return max_idx;
 }
 
-// Feature set in backtracking -> double pointer or not?
-void node_split(Node *node, Matrix *input_sub, bool **feature_set,
-                uint32_t depth_l) {
-  // Check edge condition
-  //
-  // Calculate information gain for each column -> get values by column
-  //
-  // Find the highest -> get the median value
-  // https://stackoverflow.com/questions/1961173/median-function-in-c-math-library
-  //
-  // Perform split
-  // split into two nodes (with LT and GT subselections)
+void node_split_binary(Node *node, Matrix *input_sub, bool *feature_set,
+                       uint32_t depth_l) {
+  if (input_sub->rows == 0) {
+    node->is_leaf = true;
+    return;
+  }
+
+  uint32_t label_sum = 0;
+  for (uint32_t i = 0; i < input_sub->rows; i++)
+    label_sum += mat_get(input_sub, i, input_sub->cols - 1);
+
+  if (label_sum == input_sub->rows) {
+    node->is_leaf = true;
+    node->pred = 1.0f;
+    return;
+  } else if (label_sum == 0) {
+    node->is_leaf = true;
+    node->pred = 0.0f;
+    return;
+  }
+  if (depth_l == 0) {
+    node->is_leaf = true;
+    // MACRO?
+    node->pred = label_sum * 2 >= input_sub->rows / 2 ? 1.0f : 0.0f;
+    return;
+  }
+
+  bool *attr = feature_set;
+  uint32_t j = 0;
+  while (!attr[j] && j < input_sub->cols - 1)
+    j++;
+  if (j >= input_sub->cols - 1) {
+    node->is_leaf = true;
+    node->pred = label_sum * 2 >= input_sub->rows / 2 ? 1.0f : 0.0f;
+    return;
+  }
+
+  uint32_t split_col = max_information_gain_col(input_sub, feature_set);
+  feature_set[split_col] = false;
+  float *col = mat_get_col(input_sub, split_col);
+  float th = median(col, input_sub->rows);
+  node->value = th;
+
+  Matrix *left_sub =
+      mat_subselect(input_sub, (Select_Args){.filter_col = split_col,
+                                             .threshold = th,
+                                             .type = SELECT_LTE});
+  Matrix *right_sub =
+      mat_subselect(input_sub, (Select_Args){.filter_col = split_col,
+                                             .threshold = th,
+                                             .type = SELECT_GT});
+
+  Node *left_child = malloc(sizeof(Node));
+  left_child->left = NULL;
+  left_child->right = NULL;
+  left_child->col = split_col;
+  left_child->is_leaf = false;
+  left_child->pred = label_sum * 2 >= input_sub->rows / 2 ? 1.0f : 0.0f;
+
+  node->left = (struct Node *)left_child;
+  node_split_binary(left_child, left_sub, feature_set, depth_l - 1);
+
+  Node *right_child = malloc(sizeof(Node));
+  right_child->left = NULL;
+  right_child->right = NULL;
+  right_child->col = split_col;
+  right_child->is_leaf = false;
+  right_child->pred = label_sum * 2 >= input_sub->rows / 2 ? 1.0f : 0.0f;
+
+  node->right = (struct Node *)right_child;
+  node_split_binary(right_child, right_sub, feature_set, depth_l - 1);
+  feature_set[split_col] = true;
 }
 
-// ID3 with backtracking -> O2 example
 // Binning done beforehand -> tree-builder is agnostic to
 // the feature discretization
-void model_train(Model *model, Matrix *input_bin, Matrix *labels_bin) {
-  assert(input_bin->rows == labels_bin->rows);
-  assert(labels_bin->cols == 1);
+void model_train(Model *model, Matrix *input, Matrix *labels) {
+  assert(input->rows == labels->rows);
+  assert(labels->cols == 1);
 
-  // Start with a full set of features
-  bool *feature_set = malloc(sizeof(bool) * input_bin->cols);
-  memset(feature_set, true, sizeof(bool) * input_bin->cols);
-  // TODO: hstack data and labels -> helper
-  // node_split(model->root);
+  bool *feature_set = malloc(sizeof(bool) * input->cols);
+  memset(feature_set, true, sizeof(bool) * input->cols);
+  Matrix *stacked = mat_hstack(input, labels);
+
+  node_split_binary(model->root, stacked, feature_set, model->max_depth);
 }
 
-// Not permutation invariant
+float _model_tree_traverse(Node *node, Matrix *input) {
+  // assert
+  if (node->is_leaf)
+    return node->pred;
+  return mat_get(input, 0, node->col) <= node->value
+             ? _model_tree_traverse((Node *)node->left, input)
+             : _model_tree_traverse((Node *)node->right, input);
+}
+
+float model_predict(Model *model, Matrix *input) {
+  // assert input feature N against the trained model
+  return _model_tree_traverse(model->root, input);
+}
+
+// TODO: parse flags -> bin?
 int main() {
   FILE *fp;
   // Arena
-  float *float_buf = malloc(sizeof(float) * FEATURE_DIM * ROWS);
+  float *data_buf_train =
+      malloc(sizeof(float) * FEATURE_DIM * (ROWS - HOLDOUT_LENGTH));
+  float *label_buf_train = malloc(sizeof(float) * (ROWS - HOLDOUT_LENGTH));
+
+  float *data_buf_test = malloc(sizeof(float) * FEATURE_DIM * HOLDOUT_LENGTH);
+  float *label_buf_test = malloc(sizeof(float) * HOLDOUT_LENGTH);
 
   fp = fopen("features.mat", "rb");
   if (!fp) {
     perror("fopen");
     return EXIT_FAILURE;
   }
-  size_t ret = fread(float_buf, sizeof(float), FEATURE_DIM * ROWS, fp);
+  if (fread(data_buf_train, sizeof(float),
+            FEATURE_DIM * (ROWS - HOLDOUT_LENGTH),
+            fp) != FEATURE_DIM * (ROWS - HOLDOUT_LENGTH) ||
+      fread(data_buf_test, sizeof(float), FEATURE_DIM * HOLDOUT_LENGTH, fp) !=
+          FEATURE_DIM * HOLDOUT_LENGTH)
+    return 1;
+
+  fp = fopen("labels.mat", "rb");
+  if (!fp) {
+    perror("fopen");
+    return EXIT_FAILURE;
+  }
+  if (fread(label_buf_train, sizeof(float), ROWS - HOLDOUT_LENGTH, fp) !=
+          ROWS - HOLDOUT_LENGTH ||
+      fread(label_buf_test, sizeof(float), HOLDOUT_LENGTH, fp) !=
+          HOLDOUT_LENGTH)
+    return 1;
 
   // Arena
-  Matrix input_data = {
-      .data = float_buf,
+  Matrix train_X = {
+      .data = data_buf_train,
       .cols = FEATURE_DIM,
-      .rows = ROWS,
+      .rows = ROWS - HOLDOUT_LENGTH,
+  };
+  // Transpose?
+  Matrix train_y = {
+      .data = label_buf_train,
+      .cols = 1,
+      .rows = ROWS - HOLDOUT_LENGTH,
+  };
+
+  Matrix test_X = {
+      .data = data_buf_test,
+      .cols = FEATURE_DIM,
+      .rows = HOLDOUT_LENGTH,
+  };
+  Matrix test_y = {
+      .data = label_buf_test,
+      .cols = 1,
+      .rows = HOLDOUT_LENGTH,
   };
 
   // Arena
-  Matrix bin_mapped = {.rows = DEFAULT_BINS,
-                       .cols = input_data.cols,
-                       .data =
-                           malloc(sizeof(float) * FEATURE_DIM * DEFAULT_BINS)};
+  Matrix bin_train_X = {.rows = DEFAULT_BINS,
+                        .cols = train_X.cols,
+                        .data =
+                            malloc(sizeof(float) * FEATURE_DIM * DEFAULT_BINS)};
+  bin_map_c(&bin_train_X, &train_X);
 
-  bin_map(&bin_mapped, &input_data);
+  Matrix bin_train_y = {.rows = DEFAULT_BINS,
+                        .cols = train_y.cols,
+                        .data = malloc(sizeof(float) * DEFAULT_BINS)};
+  bin_map_d(&bin_train_y, &train_y);
 
-  // {
-  //   float test_data[4] = {0.2, 0.1, 0.4, 1.9};
-  //   Matrix test_input = {
-  //       .data = test_data,
-  //       .cols = 2,
-  //       .rows = 2,
-  //   };
-  //   Matrix binned_test = {
-  //       .rows = 1, .cols = test_input.cols, .data = malloc(sizeof(float) *
-  //       2)};
-  //   bin_map(&binned_test, &test_input);
-  //
-  //   for (size_t i = 0; i < 2; i++) {
-  //     printf("%f ", binned_test.data[i]);
-  //   }
-  // }
+  Node *root = malloc(sizeof(Node));
+  root->left = NULL;
+  root->right = NULL;
+  root->col = 0;
+  root->is_leaf = false;
+
+  Model model = {.max_depth = DEFAULT_MAX_DEPTH, .root = root};
+  model_train(&model, &bin_train_X, &bin_train_y);
+
+  // LOO validation would be cool
+  uint32_t diff_sum = 0;
+  for (uint32_t row = 0; row < HOLDOUT_LENGTH; row++) {
+    float y_true = test_y.data[row];
+    // printf("y_true: %f", y_true);
+    diff_sum +=
+        fabsf(model_predict(&model, mat_get_row_full(&test_X, row)) - y_true);
+  }
+  printf("Total diff: %d", diff_sum);
 
   fclose(fp);
   return 0;
