@@ -1,5 +1,9 @@
 # hist-gbm-c
 
+## Notes
+
+Binary classification, the model structure should allow for *extending* to multiclass classification, **simple regression with mean square error** (via different methods, etc?). (Simple) pruning tools. Visualizations (`term-plot`). *Only numerical features*. No missing value handling. Ensemble would be cool.
+
 ## References
 
 - Hist bin https://proceedings.neurips.cc/paper_files/paper/2017/file/6449f44a102fde848669bdd9eb6b76fa-Paper.pdf

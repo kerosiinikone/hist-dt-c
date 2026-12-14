@@ -8,11 +8,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define FEATURE_DIM 60
-#define ROWS 207
-#define DEFAULT_BINS 20
-#define DEFAULT_MAX_DEPTH 2
-#define HOLDOUT_LENGTH 15
+// NOTE: make configurable
+
+#define FEATURE_DIM 4
+#define ROWS 1371
+#define DEFAULT_BINS 255
+#define DEFAULT_MAX_DEPTH 3
+#define HOLDOUT_LENGTH 274
+#define PRUNE_LENGTH 274
 
 typedef struct {
   uint32_t rows, cols;
@@ -44,7 +47,6 @@ Matrix *mat_get_row_full(Matrix *input, uint32_t row) {
 
 float *mat_get_col(Matrix *input, uint32_t col) {
   assert(col < input->cols);
-  // Arena allocate
   float *col_vals = malloc(sizeof(float) * input->rows);
   for (uint32_t row = 0; row < input->rows; row++) {
     col_vals[0] = mat_get(input, row, col);
@@ -164,6 +166,7 @@ Matrix *mat_subselect(Matrix *input, Select_Args args) {
   return sub_mat;
 }
 
+// Combine -> generic wrapper loop?
 void bin_map_c(Matrix *bm, Matrix *input) {
   uint32_t bins = bm->rows;
   assert(bins > 0 && input->rows >= bins && bm->cols == input->cols);
@@ -215,12 +218,11 @@ typedef struct {
 
 typedef struct {
   uint32_t max_depth;
-  // Must be set!
-  // uint32_t features;
+  // NOTE: not enforced
+  uint32_t max_leaf_count;
   Node *root;
 } Model;
 
-// Rename -> for binary classification
 // https://en.wikipedia.org/wiki/ID3_algorithm#Entropy
 // Entropy of the last col, the label -> assumes a subselection is made
 // _entropy for multiclass, generic?
@@ -331,6 +333,7 @@ void node_split_binary(Node *node, Matrix *input_sub, bool *feature_set,
   float th = median(col, input_sub->rows);
   node->value = th;
 
+  // NOTE: refactor
   Matrix *left_sub =
       mat_subselect(input_sub, (Select_Args){.filter_col = split_col,
                                              .threshold = th,
@@ -362,8 +365,6 @@ void node_split_binary(Node *node, Matrix *input_sub, bool *feature_set,
   feature_set[split_col] = true;
 }
 
-// Binning done beforehand -> tree-builder is agnostic to
-// the feature discretization
 void model_train(Model *model, Matrix *input, Matrix *labels) {
   assert(input->rows == labels->rows);
   assert(labels->cols == 1);
@@ -389,13 +390,80 @@ float model_predict(Model *model, Matrix *input) {
   return _model_tree_traverse(model->root, input);
 }
 
+// Arbitrary score out of true label N
+float _prediction_accuracy(Node *node, Matrix *input, Matrix *labels) {
+  // NOTE: task specific cmp function! (genericity)
+  double pred_score = 0.0;
+  for (uint32_t row = 0; row < input->rows; row++) {
+    pred_score +=
+        fabsf(_model_tree_traverse(node, mat_get_row_full(input, row)) -
+              mat_get(labels, row, 0));
+  }
+  return (float)pred_score;
+}
+
+float model_prediction_accuracy(Model *model, Matrix *input, Matrix *labels) {
+  // assert input feature N against the trained model
+  return _prediction_accuracy((Node *)model->root, input, labels);
+}
+
+void _reduced_error_prune(Node *node, Matrix *input, Matrix *labels) {
+  if (node->is_leaf)
+    return;
+
+  // NOTE: quite inefficient
+
+  Matrix *full_data = mat_hstack(input, labels);
+  Matrix *left_sub =
+      mat_subselect(full_data, (Select_Args){.filter_col = node->col,
+                                             .threshold = node->value,
+                                             .type = SELECT_LTE});
+  Matrix *right_sub =
+      mat_subselect(full_data, (Select_Args){.filter_col = node->col,
+                                             .threshold = node->value,
+                                             .type = SELECT_GT});
+
+  MatrixTuple left_full = mat_hsplit(left_sub, input->cols);
+  _reduced_error_prune((Node *)node->left, left_full.base, left_full.ext);
+  MatrixTuple right_full = mat_hsplit(right_sub, input->cols);
+  _reduced_error_prune((Node *)node->right, right_full.base, right_full.base);
+
+  float accuracy_before = _prediction_accuracy(node, input, labels);
+
+  Node *left = (Node *)node->left;
+  Node *right = (Node *)node->right;
+
+  // make_leaf
+  node->right = NULL;
+  node->left = NULL;
+  node->is_leaf = true;
+
+  float accuracy_after = _prediction_accuracy(node, input, labels);
+
+  if (accuracy_after < accuracy_before) {
+    node->left = (struct Node *)left;
+    node->right = (struct Node *)right;
+    node->is_leaf = false;
+  }
+}
+
+void model_prune(Model *model, Matrix *input, Matrix *labels) {
+  // assert input feature N against the trained model
+  return _reduced_error_prune(model->root, input, labels);
+}
+
 // TODO: parse flags -> bin?
+// bound checks for set lengths
 int main() {
   FILE *fp;
   // Arena
-  float *data_buf_train =
-      malloc(sizeof(float) * FEATURE_DIM * (ROWS - HOLDOUT_LENGTH));
-  float *label_buf_train = malloc(sizeof(float) * (ROWS - HOLDOUT_LENGTH));
+  float *data_buf_train = malloc(sizeof(float) * FEATURE_DIM *
+                                 (ROWS - HOLDOUT_LENGTH - PRUNE_LENGTH));
+  float *label_buf_train =
+      malloc(sizeof(float) * (ROWS - HOLDOUT_LENGTH - PRUNE_LENGTH));
+
+  float *data_buf_valid = malloc(sizeof(float) * FEATURE_DIM * PRUNE_LENGTH);
+  float *label_buf_valid = malloc(sizeof(float) * PRUNE_LENGTH);
 
   float *data_buf_test = malloc(sizeof(float) * FEATURE_DIM * HOLDOUT_LENGTH);
   float *label_buf_test = malloc(sizeof(float) * HOLDOUT_LENGTH);
@@ -405,20 +473,36 @@ int main() {
     perror("fopen");
     return EXIT_FAILURE;
   }
-  if (fread(data_buf_train, sizeof(float),
-            FEATURE_DIM * (ROWS - HOLDOUT_LENGTH),
-            fp) != FEATURE_DIM * (ROWS - HOLDOUT_LENGTH) ||
-      fread(data_buf_test, sizeof(float), FEATURE_DIM * HOLDOUT_LENGTH, fp) !=
-          FEATURE_DIM * HOLDOUT_LENGTH)
+
+  size_t n = fread(data_buf_train, sizeof(float),
+                   FEATURE_DIM * (ROWS - HOLDOUT_LENGTH - PRUNE_LENGTH), fp);
+  if (n != FEATURE_DIM * (ROWS - HOLDOUT_LENGTH - PRUNE_LENGTH)) {
+    printf("Train set: %zu\n", n);
     return 1;
+  }
+
+  n = fread(data_buf_valid, sizeof(float), FEATURE_DIM * PRUNE_LENGTH, fp);
+  if (n != FEATURE_DIM * PRUNE_LENGTH) {
+    printf("Valid set: %zu\n", n);
+    return 1;
+  }
+
+  n = fread(data_buf_test, sizeof(float), FEATURE_DIM * HOLDOUT_LENGTH, fp);
+  if (n != FEATURE_DIM * HOLDOUT_LENGTH) {
+    printf("Test set: %zu\n", n);
+    return 1;
+  }
 
   fp = fopen("labels.mat", "rb");
   if (!fp) {
     perror("fopen");
     return EXIT_FAILURE;
   }
-  if (fread(label_buf_train, sizeof(float), ROWS - HOLDOUT_LENGTH, fp) !=
-          ROWS - HOLDOUT_LENGTH ||
+
+  if (fread(label_buf_train, sizeof(float),
+            ROWS - HOLDOUT_LENGTH - PRUNE_LENGTH,
+            fp) != ROWS - HOLDOUT_LENGTH - PRUNE_LENGTH ||
+      fread(label_buf_valid, sizeof(float), PRUNE_LENGTH, fp) != PRUNE_LENGTH ||
       fread(label_buf_test, sizeof(float), HOLDOUT_LENGTH, fp) !=
           HOLDOUT_LENGTH)
     return 1;
@@ -427,13 +511,23 @@ int main() {
   Matrix train_X = {
       .data = data_buf_train,
       .cols = FEATURE_DIM,
-      .rows = ROWS - HOLDOUT_LENGTH,
+      .rows = ROWS - HOLDOUT_LENGTH - PRUNE_LENGTH,
   };
-  // Transpose?
   Matrix train_y = {
       .data = label_buf_train,
       .cols = 1,
-      .rows = ROWS - HOLDOUT_LENGTH,
+      .rows = ROWS - HOLDOUT_LENGTH - PRUNE_LENGTH,
+  };
+
+  Matrix valid_X = {
+      .data = data_buf_valid,
+      .cols = FEATURE_DIM,
+      .rows = PRUNE_LENGTH,
+  };
+  Matrix valid_y = {
+      .data = label_buf_valid,
+      .cols = 1,
+      .rows = PRUNE_LENGTH,
   };
 
   Matrix test_X = {
@@ -465,18 +559,16 @@ int main() {
   root->col = 0;
   root->is_leaf = false;
 
-  Model model = {.max_depth = DEFAULT_MAX_DEPTH, .root = root};
+  Model model = {
+      .max_depth = DEFAULT_MAX_DEPTH, .root = root, .max_leaf_count = 0};
   model_train(&model, &bin_train_X, &bin_train_y);
 
-  // LOO validation would be cool
-  uint32_t diff_sum = 0;
-  for (uint32_t row = 0; row < HOLDOUT_LENGTH; row++) {
-    float y_true = test_y.data[row];
-    // printf("y_true: %f", y_true);
-    diff_sum +=
-        fabsf(model_predict(&model, mat_get_row_full(&test_X, row)) - y_true);
-  }
-  printf("Total diff: %d", diff_sum);
+  printf("Before score: %f\n",
+         model_prediction_accuracy(&model, &test_X, &test_y));
+
+  model_prune(&model, &valid_X, &valid_y);
+  printf("After score: %f\n",
+         model_prediction_accuracy(&model, &test_X, &test_y));
 
   fclose(fp);
   return 0;
