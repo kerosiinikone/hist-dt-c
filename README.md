@@ -2,7 +2,7 @@
 
 ## Notes
 
-Binary classification, the model structure should allow for *extending* to multiclass classification, **simple regression with mean square error** (via different methods, etc?). (Simple) pruning tools. Visualizations (`term-plot`). *Only numerical features*. No missing value handling. Ensemble would be cool.
+Binary classification, the model structure should allow for *extending* to multiclass classification. Visualizations (`term-plot`). *Only numerical features*. No missing value handling. Ensemble would be cool.
 
 ## References
 

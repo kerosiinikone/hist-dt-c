@@ -10,12 +10,12 @@
 
 // NOTE: make configurable
 
-#define FEATURE_DIM 4
-#define ROWS 1371
+#define FEATURE_DIM 13
+#define ROWS 506
 #define DEFAULT_BINS 255
-#define DEFAULT_MAX_DEPTH 3
-#define HOLDOUT_LENGTH 274
-#define PRUNE_LENGTH 274
+#define DEFAULT_MAX_DEPTH 10
+#define HOLDOUT_LENGTH 200
+#define PRUNE_LENGTH 0
 
 typedef struct {
   uint32_t rows, cols;
@@ -49,7 +49,7 @@ float *mat_get_col(Matrix *input, uint32_t col) {
   assert(col < input->cols);
   float *col_vals = malloc(sizeof(float) * input->rows);
   for (uint32_t row = 0; row < input->rows; row++) {
-    col_vals[0] = mat_get(input, row, col);
+    col_vals[row] = mat_get(input, row, col);
   }
   return col_vals;
 }
@@ -124,7 +124,6 @@ Matrix *mat_subselect(Matrix *input, Select_Args args) {
   uint32_t offset = 0;
   uint32_t n_rows = 0;
 
-  // Assume all selected -> full matrix
   float *copied = malloc(sizeof(float) * cols * rows);
   for (uint32_t row = 0; row < rows; row++) {
     float val = mat_get(input, row, args.filter_col);
@@ -216,10 +215,15 @@ typedef struct {
   struct Node *left, *right;
 } Node;
 
+// TODO: how structure bin-class / regression task model hierarchy?
 typedef struct {
   uint32_t max_depth;
   // NOTE: not enforced
   uint32_t max_leaf_count;
+
+  // TEMPORARY
+  bool is_regr;
+
   Node *root;
 } Model;
 
@@ -231,8 +235,8 @@ float entropy_calc_binary(Matrix *dataset) {
   uint32_t ones = 0, zeros = 0;
 
   for (uint32_t row = 0; row < dataset->rows; row++) {
-    // Allow for small floating point error
-    if (fabsf(mat_get(dataset, row, dataset->cols - 1)) < 1e-12) {
+    // Allow for small floating point error -> configurable
+    if (fabsf(mat_get(dataset, row, dataset->cols - 1)) < 1e-6) {
       zeros++;
     } else {
       ones++;
@@ -253,11 +257,22 @@ float median(float *vals, uint32_t n) {
   return n % 2 == 0 ? (vals[n / 2 - 1] + vals[n / 2]) / 2.0 : vals[n / 2];
 }
 
+float mean(float *vals, uint32_t n) {
+  double sum = 0.0;
+  for (uint32_t i = 0; i < n; i++) {
+    sum += vals[i];
+  }
+  return sum / n;
+}
+
 uint32_t max_information_gain_col(Matrix *dataset, bool *feature_set) {
   float *inf_gains = malloc(sizeof(float) * dataset->cols);
+  for (uint32_t i = 0; i < dataset->cols; i++)
+    inf_gains[i] = -INFINITY;
+
   float base_entropy = entropy_calc_binary(dataset);
 
-  for (uint32_t i = 0; i < dataset->cols; i++) {
+  for (uint32_t i = 0; i < dataset->cols - 1; i++) {
     if (feature_set[i]) {
       float *col = mat_get_col(dataset, i);
       float th = median(col, dataset->rows);
@@ -280,7 +295,7 @@ uint32_t max_information_gain_col(Matrix *dataset, bool *feature_set) {
 
   float max = inf_gains[0];
   uint32_t max_idx = 0;
-  for (uint32_t i = 1; i < dataset->cols; i++) {
+  for (uint32_t i = 1; i < dataset->cols - 1; i++) {
     if (inf_gains[i] > max) {
       max = inf_gains[i];
       max_idx = i;
@@ -290,6 +305,7 @@ uint32_t max_information_gain_col(Matrix *dataset, bool *feature_set) {
   return max_idx;
 }
 
+// Generic node split?
 void node_split_binary(Node *node, Matrix *input_sub, bool *feature_set,
                        uint32_t depth_l) {
   if (input_sub->rows == 0) {
@@ -317,6 +333,7 @@ void node_split_binary(Node *node, Matrix *input_sub, bool *feature_set,
     return;
   }
 
+  // No more attributes to be selected
   bool *attr = feature_set;
   uint32_t j = 0;
   while (!attr[j] && j < input_sub->cols - 1)
@@ -332,6 +349,7 @@ void node_split_binary(Node *node, Matrix *input_sub, bool *feature_set,
   float *col = mat_get_col(input_sub, split_col);
   float th = median(col, input_sub->rows);
   node->value = th;
+  node->col = split_col;
 
   // NOTE: refactor
   Matrix *left_sub =
@@ -346,8 +364,8 @@ void node_split_binary(Node *node, Matrix *input_sub, bool *feature_set,
   Node *left_child = malloc(sizeof(Node));
   left_child->left = NULL;
   left_child->right = NULL;
-  left_child->col = split_col;
   left_child->is_leaf = false;
+  // TODO: should this be the left child's label_sum?
   left_child->pred = label_sum * 2 >= input_sub->rows / 2 ? 1.0f : 0.0f;
 
   node->left = (struct Node *)left_child;
@@ -356,13 +374,172 @@ void node_split_binary(Node *node, Matrix *input_sub, bool *feature_set,
   Node *right_child = malloc(sizeof(Node));
   right_child->left = NULL;
   right_child->right = NULL;
-  right_child->col = split_col;
   right_child->is_leaf = false;
+  // TODO: should this be the right child's label_sum?
   right_child->pred = label_sum * 2 >= input_sub->rows / 2 ? 1.0f : 0.0f;
 
   node->right = (struct Node *)right_child;
   node_split_binary(right_child, right_sub, feature_set, depth_l - 1);
   feature_set[split_col] = true;
+}
+
+float mse(float *y, float y_mean, uint32_t n_t) {
+  float err = 0;
+  for (uint32_t i = 0; i < n_t; i++) {
+    err += pow((y[i] - y_mean), 2);
+  }
+  return err / n_t;
+}
+
+// returns -1 if mse is zero for all
+int min_l2_dist_arg(Matrix *dataset, bool *feature_set) {
+  float *l2_dists = malloc(sizeof(float) * dataset->cols);
+  for (uint32_t i = 0; i < dataset->cols; i++)
+    l2_dists[i] = -INFINITY;
+
+  float *labels = mat_get_col(dataset, dataset->cols - 1);
+  float label_mean = mean(labels, dataset->rows);
+  float base_dist = mse(labels, label_mean, dataset->rows);
+
+  // TODO: check this edge
+  if (fabs(base_dist) < 1e-6) {
+    return -1;
+  }
+
+  for (uint32_t i = 0; i < dataset->cols - 1; i++) {
+    if (feature_set[i]) {
+      float *col = mat_get_col(dataset, i);
+      float th = median(col, dataset->rows);
+
+      Matrix *left_sub = mat_subselect(
+          dataset,
+          (Select_Args){.filter_col = i, .threshold = th, .type = SELECT_LTE});
+      Matrix *right_sub = mat_subselect(
+          dataset,
+          (Select_Args){.filter_col = i, .threshold = th, .type = SELECT_GT});
+
+      float w_left = (float)left_sub->rows / dataset->rows;
+      float w_right = (float)right_sub->rows / dataset->rows;
+
+      float *labels_left = mat_get_col(left_sub, left_sub->cols - 1);
+      float label_mean_left = mean(labels_left, left_sub->rows);
+      float left_dist = mse(labels_left, label_mean_left, left_sub->rows);
+
+      float *labels_right = mat_get_col(right_sub, right_sub->cols - 1);
+      float label_mean_right = mean(labels_right, right_sub->rows);
+      float right_dist = mse(labels_right, label_mean_right, right_sub->rows);
+
+      l2_dists[i] = base_dist - left_dist * w_left - right_dist * w_right;
+    }
+  }
+
+  float max_gain = l2_dists[0];
+  uint32_t max_idx = 0;
+  for (uint32_t i = 1; i < dataset->cols - 1; i++) {
+    if (l2_dists[i] > max_gain) {
+      max_gain = l2_dists[i];
+      max_idx = i;
+    }
+  }
+
+  return max_idx;
+}
+
+bool has_ident_features(Matrix *dataset, bool *feature_set) {
+  float min_val = 0;
+  float max_val = 0;
+  for (uint32_t i = 0; i < dataset->cols; i++) {
+    if (feature_set[i]) {
+      float *col = mat_get_col(dataset, i);
+      if (col[i] < min_val)
+        min_val = col[i];
+      if (col[i] > max_val)
+        max_val = col[i];
+    }
+    if (fabsf(max_val - min_val) > 1e-6) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// FOR TESTING, SET THESE AS GLOBAL VARS
+// min_samples_split
+// min_samples_leaf
+// min_impurity_decrease
+void node_split_regression(Node *node, Matrix *input_sub, bool *feature_set,
+                           uint32_t depth_l) {
+  if (input_sub->rows == 0) {
+    node->is_leaf = true;
+    return;
+  }
+
+  int min_var_idx = min_l2_dist_arg(input_sub, feature_set);
+  float pred =
+      mean(mat_get_col(input_sub, input_sub->cols - 1), input_sub->rows);
+
+  if (min_var_idx < 0) {
+    node->is_leaf = true;
+    node->pred = pred;
+    return;
+  }
+
+  if (has_ident_features(input_sub, feature_set)) {
+    node->is_leaf = true;
+    node->pred = pred;
+    return;
+  }
+
+  if (depth_l == 0) {
+    node->is_leaf = true;
+    node->pred = pred;
+    return;
+  }
+
+  // No more attributes to be selected
+  bool *attr = feature_set;
+  uint32_t j = 0;
+  while (!attr[j] && j < input_sub->cols - 1)
+    j++;
+  if (j >= input_sub->cols - 1) {
+    node->is_leaf = true;
+    node->pred = pred;
+    return;
+  }
+
+  feature_set[min_var_idx] = false;
+  float *col = mat_get_col(input_sub, min_var_idx);
+  float th = median(col, input_sub->rows);
+  node->value = th;
+  node->col = min_var_idx;
+
+  Matrix *left_sub =
+      mat_subselect(input_sub, (Select_Args){.filter_col = min_var_idx,
+                                             .threshold = th,
+                                             .type = SELECT_LTE});
+  Matrix *right_sub =
+      mat_subselect(input_sub, (Select_Args){.filter_col = min_var_idx,
+                                             .threshold = th,
+                                             .type = SELECT_GT});
+
+  Node *left_child = malloc(sizeof(Node));
+  left_child->left = NULL;
+  left_child->right = NULL;
+  left_child->is_leaf = false;
+  left_child->pred = pred;
+
+  node->left = (struct Node *)left_child;
+  node_split_regression(left_child, left_sub, feature_set, depth_l - 1);
+
+  Node *right_child = malloc(sizeof(Node));
+  right_child->left = NULL;
+  right_child->right = NULL;
+  right_child->is_leaf = false;
+  right_child->pred = pred;
+
+  node->right = (struct Node *)right_child;
+  node_split_regression(right_child, right_sub, feature_set, depth_l - 1);
+  feature_set[min_var_idx] = true;
 }
 
 void model_train(Model *model, Matrix *input, Matrix *labels) {
@@ -373,7 +550,11 @@ void model_train(Model *model, Matrix *input, Matrix *labels) {
   memset(feature_set, true, sizeof(bool) * input->cols);
   Matrix *stacked = mat_hstack(input, labels);
 
-  node_split_binary(model->root, stacked, feature_set, model->max_depth);
+  // switch
+  if (model->is_regr)
+    node_split_regression(model->root, stacked, feature_set, model->max_depth);
+  else
+    node_split_binary(model->root, stacked, feature_set, model->max_depth);
 }
 
 float _model_tree_traverse(Node *node, Matrix *input) {
@@ -402,6 +583,7 @@ float _prediction_accuracy(Node *node, Matrix *input, Matrix *labels) {
   return (float)pred_score;
 }
 
+// NOTE: MSE for regrs!
 float model_prediction_accuracy(Model *model, Matrix *input, Matrix *labels) {
   // assert input feature N against the trained model
   return _prediction_accuracy((Node *)model->root, input, labels);
@@ -551,24 +733,38 @@ int main() {
   Matrix bin_train_y = {.rows = DEFAULT_BINS,
                         .cols = train_y.cols,
                         .data = malloc(sizeof(float) * DEFAULT_BINS)};
-  bin_map_d(&bin_train_y, &train_y);
+  // discrete / continuous
+  bin_map_c(&bin_train_y, &train_y);
+
+  // Bin train y DEBUG
+  // for (uint32_t row = 0; row < DEFAULT_BINS; row++) {
+  //   printf("Bin train y: %f\n", mat_get(&bin_train_y, row, 0));
+  // }
 
   Node *root = malloc(sizeof(Node));
   root->left = NULL;
   root->right = NULL;
-  root->col = 0;
   root->is_leaf = false;
 
-  Model model = {
-      .max_depth = DEFAULT_MAX_DEPTH, .root = root, .max_leaf_count = 0};
+  Model model = {.max_depth = DEFAULT_MAX_DEPTH,
+                 .root = root,
+                 .max_leaf_count = 0,
+                 .is_regr = true};
   model_train(&model, &bin_train_X, &bin_train_y);
 
-  printf("Before score: %f\n",
-         model_prediction_accuracy(&model, &test_X, &test_y));
+  // Regr task
+  for (uint32_t row = 0; row < HOLDOUT_LENGTH; row++) {
+    printf("Pred: %f, true: %f\n",
+           model_predict(&model, mat_get_row_full(&test_X, row)),
+           mat_get(&test_y, row, 0));
+  }
 
-  model_prune(&model, &valid_X, &valid_y);
-  printf("After score: %f\n",
-         model_prediction_accuracy(&model, &test_X, &test_y));
+  // printf("Before score: %f\n",
+  //        model_prediction_accuracy(&model, &test_X, &test_y));
+
+  // model_prune(&model, &valid_X, &valid_y);
+  // printf("After score: %f\n",
+  //        model_prediction_accuracy(&model, &test_X, &test_y));
 
   fclose(fp);
   return 0;
