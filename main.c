@@ -7,7 +7,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define ARENA_IMPLEMENTATION
+#include "arena.h"
+
 // NOTE: make configurable
+// mat_load_from
 
 #define FEATURE_DIM 13
 #define ROWS 506
@@ -16,6 +20,7 @@
 #define DEFAULT_MAX_DEPTH 5
 #define HOLDOUT_LENGTH 130
 #define PRUNE_LENGTH 130
+#define EPSILON 1e-6
 
 typedef struct {
   uint32_t rows, cols;
@@ -39,6 +44,7 @@ Matrix *mat_get_row_full(Matrix *input, uint32_t row) {
   row_mat->cols = input->cols;
   row_mat->rows = 1;
   row_mat->data = malloc(sizeof(float) * row_mat->cols);
+	// Matrix *row_mat = mat_create();
   for (uint32_t col = 0; col < input->cols; col++) {
     mat_set(row_mat, 0, col, mat_get(input, row, col));
   }
@@ -115,7 +121,6 @@ typedef struct {
   Select_Type type;
 } Select_Args;
 
-// Uses arena allocation implicitly
 Matrix *mat_subselect(Matrix *input, Select_Args args) {
   assert(args.filter_col < input->cols);
 
@@ -124,7 +129,8 @@ Matrix *mat_subselect(Matrix *input, Select_Args args) {
   uint32_t offset = 0;
   uint32_t n_rows = 0;
 
-  float *copied = malloc(sizeof(float) * cols * rows);
+	// todo
+  float *copied = arena_alloc(a, sizeof(float) * cols * rows);
   for (uint32_t row = 0; row < rows; row++) {
     float val = mat_get(input, row, args.filter_col);
     switch (args.type) {
@@ -233,7 +239,7 @@ float entropy_calc_binary(Matrix *dataset) {
 
   for (uint32_t row = 0; row < dataset->rows; row++) {
     // Allow for small floating point error -> configurable
-    if (fabsf(mat_get(dataset, row, dataset->cols - 1)) < 1e-6) {
+    if (fabsf(mat_get(dataset, row, dataset->cols - 1)) < EPSILON) {
       zeros++;
     } else {
       ones++;
@@ -399,7 +405,7 @@ int max_variance_reduction(Matrix *dataset, bool *feature_set) {
   float base_dist = mse(labels, label_mean, dataset->rows);
 
   // TODO: check this edge
-  if (fabs(base_dist) < 1e-6)
+  if (fabs(base_dist) < EPSILON)
     return -1;
 
   for (uint32_t i = 0; i < dataset->cols - 1; i++) {
@@ -452,14 +458,14 @@ bool has_ident_features(Matrix *dataset, bool *feature_set) {
       if (col[i] > max_val)
         max_val = col[i];
     }
-    if (fabsf(max_val - min_val) > 1e-6) {
+    if (fabsf(max_val - min_val) > EPSILON) {
       return false;
     }
   }
   return true;
 }
 
-// NOTE: FOR TESTING, SET THESE AS GLOBAL VARS
+// NOTE: as hyperparameters for the model struct
 // min_samples_split
 // min_samples_leaf
 // min_impurity_decrease
@@ -601,7 +607,6 @@ float model_prediction_accuracy(Model *model, Matrix *input, Matrix *labels) {
   return _node_prediction_accuracy((Node *)model->root, input, labels);
 }
 
-// TODO: route (via f pointers, switch, etc) to right metrics (regr vs. class)
 void _reduced_error_prune(Node *node, Matrix *input, Matrix *labels,
                           bool is_regr) {
   if (node->is_leaf)
@@ -653,21 +658,64 @@ void model_prune(Model *model, Matrix *input, Matrix *labels) {
   return _reduced_error_prune(model->root, input, labels, model->is_regr);
 }
 
-// TODO: parse flags -> bin?
+// parse flags -> bin?
 // bound checks for set lengths
+
+Matrix *mat_create(Arena *a, uint32_t rows, uint32_t cols) {
+  Matrix *mat = arena_alloc(a, sizeof(Matrix));
+  mat->data = arena_alloc(a, rows * cols * sizeof(float));
+  mat->rows = rows;
+  mat->cols = cols;
+  return mat;
+}
+
+Matrix *mat_create_from(Arena *a, uint32_t rows, uint32_t cols, float *data) {
+  Matrix *mat = arena_alloc(a, sizeof(Matrix));
+  mat->data = data;
+  mat->rows = rows;
+  mat->cols = cols;
+  return mat;
+}
+
+// todo
+Matrix *mat_load_from(Arena *a, uint32_t rows, uint32_t cols, FILE *fp);
+
+Node *node_create(Arena *a, Node *left, Node *right, bool is_leaf, float pred,
+                  float value, uint32_t col) {
+  Node *node = arena_alloc(a, sizeof(Node));
+  node->left = (struct Node *)left;
+  node->right = (struct Node *)right;
+  node->is_leaf = is_leaf;
+  node->pred = pred;
+  node->value = value;
+  node->col = col;
+  return node;
+}
+
+Node *node_create_default(Arena *a) {
+  Node *node = arena_alloc(a, sizeof(Node));
+  node->left = NULL;
+  node->right = NULL;
+  node->is_leaf = false;
+  return node;
+}
+
 int main(int argc, char **argv) {
   FILE *fp;
-  // Arena
-  float *data_buf_train = malloc(sizeof(float) * FEATURE_DIM *
-                                 (ROWS - HOLDOUT_LENGTH - PRUNE_LENGTH));
+  Arena a = {0};
+
+  float *data_buf_train = arena_alloc(
+      &a, sizeof(float) * FEATURE_DIM * (ROWS - HOLDOUT_LENGTH - PRUNE_LENGTH));
   float *label_buf_train =
-      malloc(sizeof(float) * (ROWS - HOLDOUT_LENGTH - PRUNE_LENGTH));
+      arena_alloc(&a, sizeof(float) * (ROWS - HOLDOUT_LENGTH - PRUNE_LENGTH));
 
-  float *data_buf_valid = malloc(sizeof(float) * FEATURE_DIM * PRUNE_LENGTH);
-  float *label_buf_valid = malloc(sizeof(float) * PRUNE_LENGTH);
+  float *data_buf_valid =
+      arena_alloc(&a, sizeof(float) * FEATURE_DIM * PRUNE_LENGTH);
+  float *label_buf_valid = arena_alloc(&a, sizeof(float) * PRUNE_LENGTH);
 
-  float *data_buf_test = malloc(sizeof(float) * FEATURE_DIM * HOLDOUT_LENGTH);
-  float *label_buf_test = malloc(sizeof(float) * HOLDOUT_LENGTH);
+  float *data_buf_test =
+      arena_alloc(&a, sizeof(float) * FEATURE_DIM * HOLDOUT_LENGTH);
+  float *label_buf_test = arena_alloc(&a, sizeof(float) * HOLDOUT_LENGTH);
 
   fp = fopen("features.mat", "rb");
   if (!fp) {
@@ -678,19 +726,16 @@ int main(int argc, char **argv) {
   size_t n = fread(data_buf_train, sizeof(float),
                    FEATURE_DIM * (ROWS - HOLDOUT_LENGTH - PRUNE_LENGTH), fp);
   if (n != FEATURE_DIM * (ROWS - HOLDOUT_LENGTH - PRUNE_LENGTH)) {
-    printf("Train set: %zu\n", n);
     return 1;
   }
 
   n = fread(data_buf_valid, sizeof(float), FEATURE_DIM * PRUNE_LENGTH, fp);
   if (n != FEATURE_DIM * PRUNE_LENGTH) {
-    printf("Valid set: %zu\n", n);
     return 1;
   }
 
   n = fread(data_buf_test, sizeof(float), FEATURE_DIM * HOLDOUT_LENGTH, fp);
   if (n != FEATURE_DIM * HOLDOUT_LENGTH) {
-    printf("Test set: %zu\n", n);
     return 1;
   }
 
@@ -752,38 +797,28 @@ int main(int argc, char **argv) {
   Matrix bin_train_y = {.rows = DEFAULT_BINS,
                         .cols = train_y.cols,
                         .data = malloc(sizeof(float) * DEFAULT_BINS)};
-  // discrete / continuous
   bin_map_c(&bin_train_y, &train_y);
 
-  // Bin train y DEBUG
-  // for (uint32_t row = 0; row < DEFAULT_BINS; row++) {
-  //   printf("Bin train y: %f\n", mat_get(&bin_train_y, row, 0));
-  // }
-
-  Node *root = malloc(sizeof(Node));
-  root->left = NULL;
-  root->right = NULL;
-  root->is_leaf = false;
-
+  Node *root = node_create_default(&a);
   Model model = {.max_depth = DEFAULT_MAX_DEPTH,
                  .root = root,
                  .max_leaf_count = 0,
                  .is_regr = true};
   model_train(&model, &bin_train_X, &bin_train_y);
 
-  // model_prune(&model, &valid_X, &valid_y);
-  // Regr task
   for (uint32_t row = 0; row < HOLDOUT_LENGTH; row++) {
     printf("Pred: %f, true: %f\n",
            model_predict(&model, mat_get_row_full(&test_X, row)),
            mat_get(&test_y, row, 0));
   }
 
-  // printf("Before score: %f\n", model_mse(&model, &test_X, &test_y));
-  //
-  // model_prune(&model, &valid_X, &valid_y);
-  // printf("After score: %f\n", model_mse(&model, &test_X, &test_y));
+  printf("Before score: %f\n", model_mse(&model, &test_X, &test_y));
+  model_prune(&model, &valid_X, &valid_y);
+  printf("After score: %f\n", model_mse(&model, &test_X, &test_y));
 
   fclose(fp);
+  arena_reset(&a);
+  arena_free(&a);
+
   return 0;
 }
