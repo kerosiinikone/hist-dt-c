@@ -1,5 +1,4 @@
 #include <assert.h>
-#include <linux/limits.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -12,10 +11,11 @@
 
 #define FEATURE_DIM 13
 #define ROWS 506
-#define DEFAULT_BINS 255
-#define DEFAULT_MAX_DEPTH 10
-#define HOLDOUT_LENGTH 200
-#define PRUNE_LENGTH 0
+// TODO: check that N of bins is always within row N
+#define DEFAULT_BINS 200
+#define DEFAULT_MAX_DEPTH 5
+#define HOLDOUT_LENGTH 130
+#define PRUNE_LENGTH 130
 
 typedef struct {
   uint32_t rows, cols;
@@ -227,9 +227,6 @@ typedef struct {
   Node *root;
 } Model;
 
-// https://en.wikipedia.org/wiki/ID3_algorithm#Entropy
-// Entropy of the last col, the label -> assumes a subselection is made
-// _entropy for multiclass, generic?
 float entropy_calc_binary(Matrix *dataset) {
   double entropy = 0.0f;
   uint32_t ones = 0, zeros = 0;
@@ -392,7 +389,7 @@ float mse(float *y, float y_mean, uint32_t n_t) {
 }
 
 // returns -1 if mse is zero for all
-int min_l2_dist_arg(Matrix *dataset, bool *feature_set) {
+int max_variance_reduction(Matrix *dataset, bool *feature_set) {
   float *l2_dists = malloc(sizeof(float) * dataset->cols);
   for (uint32_t i = 0; i < dataset->cols; i++)
     l2_dists[i] = -INFINITY;
@@ -402,9 +399,8 @@ int min_l2_dist_arg(Matrix *dataset, bool *feature_set) {
   float base_dist = mse(labels, label_mean, dataset->rows);
 
   // TODO: check this edge
-  if (fabs(base_dist) < 1e-6) {
+  if (fabs(base_dist) < 1e-6)
     return -1;
-  }
 
   for (uint32_t i = 0; i < dataset->cols - 1; i++) {
     if (feature_set[i]) {
@@ -463,7 +459,7 @@ bool has_ident_features(Matrix *dataset, bool *feature_set) {
   return true;
 }
 
-// FOR TESTING, SET THESE AS GLOBAL VARS
+// NOTE: FOR TESTING, SET THESE AS GLOBAL VARS
 // min_samples_split
 // min_samples_leaf
 // min_impurity_decrease
@@ -474,7 +470,7 @@ void node_split_regression(Node *node, Matrix *input_sub, bool *feature_set,
     return;
   }
 
-  int min_var_idx = min_l2_dist_arg(input_sub, feature_set);
+  int min_var_idx = max_variance_reduction(input_sub, feature_set);
   float pred =
       mean(mat_get_col(input_sub, input_sub->cols - 1), input_sub->rows);
 
@@ -572,24 +568,42 @@ float model_predict(Model *model, Matrix *input) {
 }
 
 // Arbitrary score out of true label N
-float _prediction_accuracy(Node *node, Matrix *input, Matrix *labels) {
-  // NOTE: task specific cmp function! (genericity)
+// not real accuracy -> score
+float _node_prediction_accuracy(Node *node, Matrix *input, Matrix *labels) {
   double pred_score = 0.0;
-  for (uint32_t row = 0; row < input->rows; row++) {
+  for (uint32_t row = 0; row < input->rows; row++)
+    // NOTE: abstract?
     pred_score +=
         fabsf(_model_tree_traverse(node, mat_get_row_full(input, row)) -
               mat_get(labels, row, 0));
-  }
   return (float)pred_score;
 }
 
-// NOTE: MSE for regrs!
-float model_prediction_accuracy(Model *model, Matrix *input, Matrix *labels) {
-  // assert input feature N against the trained model
-  return _prediction_accuracy((Node *)model->root, input, labels);
+float _node_mse(Node *node, Matrix *input, Matrix *labels) {
+  // assert
+  double total_mse = 0.0;
+  for (uint32_t row = 0; row < input->rows; row++)
+    // NOTE: abstract -> essentially MSE
+    total_mse +=
+        powf(mat_get(labels, row, 0) -
+                 _model_tree_traverse(node, mat_get_row_full(input, row)),
+             2);
+  return (float)total_mse / input->rows;
 }
 
-void _reduced_error_prune(Node *node, Matrix *input, Matrix *labels) {
+float model_mse(Model *model, Matrix *input, Matrix *labels) {
+  // assert input feature N against the trained model
+  return _node_mse(model->root, input, labels);
+}
+
+float model_prediction_accuracy(Model *model, Matrix *input, Matrix *labels) {
+  // assert input feature N against the trained model
+  return _node_prediction_accuracy((Node *)model->root, input, labels);
+}
+
+// TODO: route (via f pointers, switch, etc) to right metrics (regr vs. class)
+void _reduced_error_prune(Node *node, Matrix *input, Matrix *labels,
+                          bool is_regr) {
   if (node->is_leaf)
     return;
 
@@ -606,11 +620,15 @@ void _reduced_error_prune(Node *node, Matrix *input, Matrix *labels) {
                                              .type = SELECT_GT});
 
   MatrixTuple left_full = mat_hsplit(left_sub, input->cols);
-  _reduced_error_prune((Node *)node->left, left_full.base, left_full.ext);
+  _reduced_error_prune((Node *)node->left, left_full.base, left_full.ext,
+                       is_regr);
   MatrixTuple right_full = mat_hsplit(right_sub, input->cols);
-  _reduced_error_prune((Node *)node->right, right_full.base, right_full.base);
+  _reduced_error_prune((Node *)node->right, right_full.base, right_full.base,
+                       is_regr);
 
-  float accuracy_before = _prediction_accuracy(node, input, labels);
+  // temp
+  float score_bef = !is_regr ? _node_prediction_accuracy(node, input, labels)
+                             : -1.0 * _node_mse(node, input, labels);
 
   Node *left = (Node *)node->left;
   Node *right = (Node *)node->right;
@@ -620,9 +638,10 @@ void _reduced_error_prune(Node *node, Matrix *input, Matrix *labels) {
   node->left = NULL;
   node->is_leaf = true;
 
-  float accuracy_after = _prediction_accuracy(node, input, labels);
+  float score_aft = !is_regr ? _node_prediction_accuracy(node, input, labels)
+                             : -1.0 * _node_mse(node, input, labels);
 
-  if (accuracy_after < accuracy_before) {
+  if (score_aft < score_bef) {
     node->left = (struct Node *)left;
     node->right = (struct Node *)right;
     node->is_leaf = false;
@@ -631,12 +650,12 @@ void _reduced_error_prune(Node *node, Matrix *input, Matrix *labels) {
 
 void model_prune(Model *model, Matrix *input, Matrix *labels) {
   // assert input feature N against the trained model
-  return _reduced_error_prune(model->root, input, labels);
+  return _reduced_error_prune(model->root, input, labels, model->is_regr);
 }
 
 // TODO: parse flags -> bin?
 // bound checks for set lengths
-int main() {
+int main(int argc, char **argv) {
   FILE *fp;
   // Arena
   float *data_buf_train = malloc(sizeof(float) * FEATURE_DIM *
@@ -752,6 +771,7 @@ int main() {
                  .is_regr = true};
   model_train(&model, &bin_train_X, &bin_train_y);
 
+  // model_prune(&model, &valid_X, &valid_y);
   // Regr task
   for (uint32_t row = 0; row < HOLDOUT_LENGTH; row++) {
     printf("Pred: %f, true: %f\n",
@@ -759,12 +779,10 @@ int main() {
            mat_get(&test_y, row, 0));
   }
 
-  // printf("Before score: %f\n",
-  //        model_prediction_accuracy(&model, &test_X, &test_y));
-
+  // printf("Before score: %f\n", model_mse(&model, &test_X, &test_y));
+  //
   // model_prune(&model, &valid_X, &valid_y);
-  // printf("After score: %f\n",
-  //        model_prediction_accuracy(&model, &test_X, &test_y));
+  // printf("After score: %f\n", model_mse(&model, &test_X, &test_y));
 
   fclose(fp);
   return 0;
