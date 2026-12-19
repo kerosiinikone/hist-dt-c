@@ -1,5 +1,7 @@
 # hist-gbm-c (WIP DEMO)
 
+Also not real histogram binning; currently merely downsamples neighbor rows. *Will change*.
+
 ## Notes
 
 Binary classification, the model structure should allow for *extending* to multiclass classification. Visualizations (`term-plot`). *Only numerical features*. No missing value handling. Ensemble would be cool.
